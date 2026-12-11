@@ -4,6 +4,8 @@ An entity component for CRYENGINE 5.7.1 LTS that is placed over the seam between
 It draws the models inside its box a second time where they are, with the soft depth test of the terrain shader, so that a buried surface shows through the surface of the other model: fully at the intersection line, fading out from there.
 The box sets where this happens, Blend Distance how far it reaches, and the rotation only the share each model gets.
 
+This version is built into `CryDefaultEntities`, so the engine has to be changed and built. If you need a pure plugin which leaves the engine as it is, use [Meld Decal plugin](https://github.com/z060142/CRYENGINE-Meld-Decal-plugin). Both register the same component, so use one of them, not both.
+
 ## Contents
 
 - `src\`: the finished versions of the 9 files, in the same paths as in the engine.
