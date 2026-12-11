@@ -6,7 +6,7 @@ The box sets where this happens, Blend Distance how far it reaches, and the rota
 
 ## Contents
 
-- `src\`: the finished versions of the 11 files, in the same paths as in the engine.
+- `src\`: the finished versions of the 9 files, in the same paths as in the engine.
 - `meld-decal-5.7.1.patch`: the same change as a patch against the 5.7.1 source.
 
 Development and testing happen in the engine's own repository. This one only holds the result.
@@ -19,7 +19,7 @@ Apply the patch in the engine root. Keep `-c core.autocrlf=false`, or the line e
 git -c core.autocrlf=false apply --whitespace=nowarn E:\Coding6\MeldDecal\meld-decal-5.7.1.patch
 ```
 
-Then generate the build solution again (two files are new) and rebuild `Cry3DEngine` and `CryDefaultEntities`. The other modules can stay the official binaries; the renderer is not changed.
+Then generate the build solution again (four source files are new) and rebuild `CryDefaultEntities`. That is the only module to build: the 3D engine and the renderer are not changed, so everything else can stay the official binaries.
 
 ## Use
 
@@ -40,7 +40,7 @@ The models have to be brushes with an Illum material, without Blend Layer or Dir
 ## Limits
 
 - The terrain takes no part, only models do.
-- A change to a model's material shows only after the level is loaded again.
+- A change inside a model's material shows only after the level is loaded again.
 - Everything is rebuilt whenever a model underneath moves, so it does not suit objects that keep moving.
 - Once a model switches to a lower LOD the overlay no longer fits it.
 - The width of the transition changes with the view angle, and the dark SSDO line in the crease stays.

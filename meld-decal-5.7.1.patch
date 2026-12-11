@@ -1,207 +1,300 @@
-diff --git a/Code/CryEngine/Cry3DEngine/3dEngine.cpp b/Code/CryEngine/Cry3DEngine/3dEngine.cpp
-index 2c08915a..96813431 100644
---- a/Code/CryEngine/Cry3DEngine/3dEngine.cpp
-+++ b/Code/CryEngine/Cry3DEngine/3dEngine.cpp
-@@ -6600,6 +6600,12 @@ void C3DEngine::AsyncOctreeUpdate(IRenderNode* pEnt, uint32 nFrameID, bool bUnRe
- 		GetTerrain()->ResetTerrainVertBuffers(&aabb);
- 	}
- 
-+	if (eERType == eERType_Brush || eERType == eERType_MovableBrush)
-+	{
-+		// update meld decals which copied (or now have to copy) the geometry of this object
-+		CDecalRenderNode::OnMeldGeometryChanged(pEnt, aabb);
-+	}
+diff --git a/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt b/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt
+index 9fe6b76a..1a075e42 100644
+--- a/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt
++++ b/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt
+@@ -71,6 +71,10 @@ add_sources("CryDefaultEntities_uber_0.cpp"
+ 		"DefaultComponents/Effects/FogComponent.h"
+ 		"DefaultComponents/Effects/DecalComponent.cpp"
+ 		"DefaultComponents/Effects/DecalComponent.h"
++		"DefaultComponents/Effects/MeldDecalComponent.cpp"
++		"DefaultComponents/Effects/MeldDecalComponent.h"
++		"DefaultComponents/Effects/MeldDecalRenderNode.cpp"
++		"DefaultComponents/Effects/MeldDecalRenderNode.h"
+ 		"DefaultComponents/Effects/WaterRippleComponent.cpp"
+ 		"DefaultComponents/Effects/WaterRippleComponent.h"
+ 		"DefaultComponents/Effects/RainComponent.cpp"
+diff --git a/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.cpp b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.cpp
+new file mode 100644
+index 00000000..5d139195
+--- /dev/null
++++ b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.cpp
+@@ -0,0 +1,100 @@
++#include "StdAfx.h"
++#include "MeldDecalComponent.h"
 +
- 	if (!(dwRndFlags & ERF_RENDER_ALWAYS) && !(dwRndFlags & ERF_CASTSHADOWMAPS))
- 		if (GetCVars()->e_ObjFastRegister && pEnt->GetParent() && ((COctreeNode*)pEnt->GetParent())->IsRightNode(aabb, fObjRadiusSqr, pEnt->m_fWSMaxViewDist))
- 		{
-@@ -6773,6 +6779,12 @@ bool C3DEngine::UnRegisterEntityImpl(IRenderNode* pEnt)
- 		GetTerrain()->ResetTerrainVertBuffers(&nodeBox);
- 	}
- 
-+	if (eRenderNodeType == eERType_Brush || eRenderNodeType == eERType_MovableBrush)
-+	{
-+		// update meld decals which copied the geometry of this object
-+		CDecalRenderNode::OnMeldGeometryChanged(pEnt, pEnt->GetBBox());
-+	}
++#include <CryRenderer/IRenderAuxGeom.h>
 +
- 	return bFound;
- }
- 
-diff --git a/Code/CryEngine/Cry3DEngine/DecalRenderNode.cpp b/Code/CryEngine/Cry3DEngine/DecalRenderNode.cpp
-index 8bb44bf6..1ca1ae11 100644
---- a/Code/CryEngine/Cry3DEngine/DecalRenderNode.cpp
-+++ b/Code/CryEngine/Cry3DEngine/DecalRenderNode.cpp
-@@ -20,6 +20,11 @@ CDecalRenderNode::CDecalRenderNode()
- 	, m_nLastRenderedFrameId(0)
- 	, m_nLayerId(0)
- 	, m_physEnt(0)
-+	, m_meld(false)
-+	, m_meldOrigin(ZERO)
-+	, m_meldDirty(false)
-+	, m_meldIncomplete(false)
-+	, m_meldRetryFrameId(0)
- {
- 	GetInstCount(GetRenderNodeType())++;
- 
-@@ -30,6 +35,7 @@ CDecalRenderNode::~CDecalRenderNode()
- {
- 	GetInstCount(GetRenderNodeType())--;
- 
-+	SetMeldEnabled(false);
- 	DeleteDecals();
- 	Get3DEngine()->FreeRenderNodeState(this);
- 	if (m_physEnt)
-@@ -41,6 +47,23 @@ const SDecalProperties* CDecalRenderNode::GetDecalProperties() const
- 	return &m_decalProperties;
- }
- 
-+void CDecalRenderNode::SetMeldProperties(const SDecalMeldProperties* pProperties)
++namespace Cry
 +{
-+	if (pProperties)
-+	{
-+		const bool bMaterialParams = pProperties->m_diffuse != m_meldProperties.m_diffuse || pProperties->m_normal != m_meldProperties.m_normal ||
-+		                             pProperties->m_specular != m_meldProperties.m_specular || pProperties->m_range != m_meldProperties.m_range;
-+
-+		m_meldProperties = *pProperties;
-+
-+		if (bMaterialParams)
-+			UpdateMeldMaterials();
-+	}
-+
-+	SetMeldEnabled(pProperties != nullptr);
-+	m_meldDirty = m_meld;
++namespace DefaultComponents
++{
++void CMeldDecalComponent::Register(Schematyc::CEnvRegistrationScope& componentScope)
++{
 +}
 +
- void CDecalRenderNode::DeleteDecals()
- {
- 	for (size_t i(0); i < m_decals.size(); ++i)
-@@ -331,7 +354,11 @@ void CDecalRenderNode::SetDecalProperties(const SDecalProperties& properties)
- 	m_localBounds = AABB(-properties.m_radius * Vec3(1, 1, 1), properties.m_radius * Vec3(1, 1, 1));
- 
- 	// register material
--	m_pMaterial = GetMatMan()->LoadMaterial(properties.m_pMaterialName, false);
-+	// meld decals don't project a material, the default one is only there to keep material dependent code paths valid
-+	if (m_meld && (!properties.m_pMaterialName || !properties.m_pMaterialName[0]))
-+		m_pMaterial = GetMatMan()->GetDefaultMaterial();
-+	else
-+		m_pMaterial = GetMatMan()->LoadMaterial(properties.m_pMaterialName, false);
- 
- 	// copy decal properties
- 	m_decalProperties = properties;
-@@ -343,7 +370,7 @@ void CDecalRenderNode::SetDecalProperties(const SDecalProperties& properties)
- 	bool bForced = 0;
- 
- 	// TOOD: Revive support for planar decals in new pipeline
--	if (properties.m_deferred || (GetCVars()->e_DecalsDeferredStatic
-+	if (properties.m_deferred || m_meld || (GetCVars()->e_DecalsDeferredStatic
- 	                              /*&& (m_decalProperties.m_projectionType != SDecalProperties::ePlanar && m_decalProperties.m_projectionType != SDecalProperties::eProjectOnTerrain)*/))
- 	{
- 		m_decalProperties.m_projectionType = SDecalProperties::ePlanar;
-@@ -367,6 +394,15 @@ void CDecalRenderNode::SetDecalProperties(const SDecalProperties& properties)
- 	m_Matrix = m_Matrix * matScale;
- 	m_Matrix.SetTranslation(properties.m_pos);
- 
-+	if (m_meld)
++void CMeldDecalComponent::Initialize()
++{
++	Spawn();
++}
++
++void CMeldDecalComponent::ProcessEvent(const SEntityEvent& event)
++{
++	switch (event.event)
 +	{
-+		// meld decals are rotated and scaled in place, so the bounds can't wait for a position change
-+		m_WSBBox = GetMeldBBox();
-+		m_meldDirty = true;
-+		if (GetParent())
-+			Get3DEngine()->RegisterEntity(this);
++	case ENTITY_EVENT_XFORM:
++	case ENTITY_EVENT_COMPONENT_PROPERTY_CHANGED:
++	case ENTITY_EVENT_HIDE:
++	case ENTITY_EVENT_UNHIDE:
++	case ENTITY_EVENT_INVISIBLE:
++	case ENTITY_EVENT_VISIBLE:
++		{
++			Spawn();
++		}
++		break;
 +	}
++}
 +
- 	bool hasPhys = false;
- 	if (m_pMaterial && m_pMaterial->GetSurfaceTypeId() &&
- 	    (properties.m_projectionType == SDecalProperties::eProjectOnTerrainAndStaticObjects || properties.m_projectionType == SDecalProperties::eProjectOnTerrain))
-@@ -547,6 +583,7 @@ IRenderNode* CDecalRenderNode::Clone() const
- 	pDestDecal->m_WSBBox = m_WSBBox;
- 	pDestDecal->m_Matrix = m_Matrix;
- 	pDestDecal->m_nLayerId = m_nLayerId;
-+	pDestDecal->SetMeldProperties(m_meld ? &m_meldProperties : nullptr);
- 
- 	//IRenderNode member vars
- 	//	We cannot just copy over due to issues with the linked list of IRenderNode objects
-@@ -564,11 +601,14 @@ void CDecalRenderNode::SetMatrix(const Matrix34& mat)
- 	m_pos = translation;
- 	m_Matrix.SetTranslation(translation);
- 
--	if (m_decalProperties.m_projectionType == SDecalProperties::ePlanar)
-+	if (m_decalProperties.m_projectionType == SDecalProperties::ePlanar && !m_meld)
- 		m_WSBBox.SetTransformedAABB(m_Matrix, AABB(-Vec3(1, 1, 0.5f), Vec3(1, 1, 0.5f)));
- 	else
- 		m_WSBBox.SetTransformedAABB(m_Matrix, AABB(-Vec3(1, 1, 1), Vec3(1, 1, 1)));
- 
-+	if (m_meld)
-+		m_WSBBox = GetMeldBBox();
++Cry::Entity::EventFlags CMeldDecalComponent::GetEventMask() const
++{
++	Cry::Entity::EventFlags bitFlags = ENTITY_EVENT_XFORM;
++	bitFlags |= ENTITY_EVENT_COMPONENT_PROPERTY_CHANGED;
++	bitFlags |= ENTITY_EVENT_HIDE;
++	bitFlags |= ENTITY_EVENT_UNHIDE;
++	bitFlags |= ENTITY_EVENT_INVISIBLE;
++	bitFlags |= ENTITY_EVENT_VISIBLE;
 +
- 	Get3DEngine()->RegisterEntity(this);
- }
- 
-@@ -580,10 +620,13 @@ void CDecalRenderNode::SetMatrixFull(const Matrix34& mat)
- 	m_Matrix = mat;
- 	m_pos = mat.GetTranslation();
- 
--	if (m_decalProperties.m_projectionType == SDecalProperties::ePlanar)
-+	if (m_decalProperties.m_projectionType == SDecalProperties::ePlanar && !m_meld)
- 		m_WSBBox.SetTransformedAABB(m_Matrix, AABB(-Vec3(1, 1, 0.5f), Vec3(1, 1, 0.5f)));
- 	else
- 		m_WSBBox.SetTransformedAABB(m_Matrix, AABB(-Vec3(1, 1, 1), Vec3(1, 1, 1)));
++	return bitFlags;
++}
 +
-+	if (m_meld)
-+		m_WSBBox = GetMeldBBox();
- }
- 
- const char* CDecalRenderNode::GetEntityClassName() const
-@@ -609,6 +652,12 @@ void CDecalRenderNode::Render(const SRendParams& rParam, const SRenderingPassInf
- 	// all decals belonging to this node, regardless of type
- 	float fDistFading = SATURATE((1.f - rParam.fDistance / m_fWSMaxViewDist) * DIST_FADING_FACTOR);
- 
-+	if (m_meld)
++void CMeldDecalComponent::Spawn()
++{
++	if (!m_pRenderNode)
++		m_pRenderNode.reset(new CMeldDecalRenderNode());
++
++	// The node is not in a slot of the entity, so the component passes on what a slot would
++	const bool bHidden = m_pEntity->IsHidden() || m_pEntity->IsInvisible();
++	m_pRenderNode->SetRndFlags(ERF_HIDDEN, bHidden);
++
++	SMeldDecalProperties properties;
++	properties.m_opacity = m_opacity;
++	properties.m_range = max(m_range.value, 0.001f);
++	properties.m_border = max(m_border.value, 0.01f);
++	properties.m_angleInfluence = m_angleInfluence;
++	properties.m_angleSharpness = max(m_angleSharpness.value, 0.05f);
++	properties.m_diffuse = m_diffuseOpacity;
++	properties.m_normal = m_normalOpacity;
++	properties.m_specular = m_specularOpacity;
++
++	// the box of the decal is the unit box in this transform
++	m_pRenderNode->SetParams(GetWorldTransformMatrix(), properties);
++}
++
++void CMeldDecalComponent::Remove()
++{
++	m_pRenderNode.reset();
++}
++
++#ifndef RELEASE
++void CMeldDecalComponent::Render(const IEntity& entity, const IEntityComponent& component, SEntityPreviewContext& context) const
++{
++	if (context.bSelected)
 +	{
-+		RenderMeld(rParam, passInfo);
-+		return;
++		const ColorB color = context.debugDrawInfo.color;
++		const ColorB areaColor = ColorB(255, 160, 0);
++
++		const Matrix34 volumeTransform = GetWorldTransformMatrix();
++
++		IRenderAuxGeom* pAuxRenderer = gEnv->pAuxGeomRenderer;
++
++		// The box in which the models are melded, and its inner part where the effect has its full strength
++		const float inner = 1.0f - clamp_tpl(m_border.value, 0.01f, 1.0f);
++		pAuxRenderer->DrawAABB(AABB(Vec3(-1, -1, -1), Vec3(1, 1, 1)), volumeTransform, false, color, eBBD_Faceted);
++		pAuxRenderer->DrawAABB(AABB(Vec3(-inner, -inner, -inner), Vec3(inner, inner, inner)), volumeTransform, false, areaColor, eBBD_Faceted);
++
++		// Normal of the decal: the model whose surfaces face it more gets the bigger share
++		const Vec3 center = volumeTransform.GetTranslation();
++		pAuxRenderer->DrawLine(center, areaColor, center + volumeTransform.GetColumn2(), areaColor, 3.0f);
 +	}
++}
++#endif
++}
++}
+diff --git a/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.h b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.h
+new file mode 100644
+index 00000000..a4c8e13b
+--- /dev/null
++++ b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.h
+@@ -0,0 +1,138 @@
++#pragma once
 +
- 	if (m_decalProperties.m_deferred)
- 	{
- 		if (passInfo.IsShadowPass())
-@@ -731,3 +780,845 @@ IMaterial* CDecalRenderNode::GetMaterial(Vec3* pHitPos) const
- {
- 	return m_pOverrideMaterial ? m_pOverrideMaterial : m_pMaterial;
- }
++#include "MeldDecalRenderNode.h"
 +
-+//////////////////////////////////////////////////////////////////////////
-+// Meld decal
-+//
-+// Makes the models inside its box look like one piece around the lines where they intersect. It works like the
-+// soft depth test of the terrain layers (%SOFT_DEPTH_TEST in Terrain.cfx), with every model in the role of the terrain:
-+//
-+// The triangles of the models inside the box are copied and drawn again, where they are, as an overlay into the
-+// G-buffer, with the material and the texture coordinates of their model. The shader of the overlay (MeldDecal.cfx,
-+// Illum with a soft depth test) depth tests them as if they were closer to the camera, so they also cover what lies up
-+// to the blend distance in front of them, and fades them by how close the two surfaces are. So the part of a model
-+// which is buried in another model shows through the surface of that model: fully at the intersection line, not at all
-+// one blend distance away from it. No geometry is moved or made up, and where nothing intersects nothing changes.
-+//
-+//   box of the decal      - where this happens. The overlay fades out towards the sides of the box.
-+//   blend distance        - how far from the intersection line the materials reach into each other
-+//   rotation of the decal - only the shares of the models: the one whose surfaces are more parallel to the decal gets
-+//                           more. At an intersection line both sides show the same mix, by these shares.
-+//
-+// A copy also covers the model it was copied from, where it draws the same material over itself. The alpha of the
-+// layers is set with that in mind (see BuildMeldLayers), which is why the overlay has to look exactly like the model.
-+//////////////////////////////////////////////////////////////////////////
++#include <CryRenderer/IRenderer.h>
++#include <CryRenderer/IShader.h>
 +
++#include <CrySchematyc/MathTypes.h>
++#include <CrySchematyc/Env/IEnvRegistrar.h>
++#include <CrySerialization/Decorators/Range.h>
++
++class CPlugin_CryDefaultEntities;
++
++namespace Cry
++{
++	namespace DefaultComponents
++	{
++		//! Float property with limits like Schematyc::Range, and with a step for the editor: dragging the field changes the
++		//! value by one step per pixel, and the default step of 0.1 is far too coarse for values between 0 and 1.
++		//! The step is 1 / TStepsPerUnit.
++		template<int TMin, int TMax, int TStepsPerUnit>
++		struct SMeldRange
++		{
++			SMeldRange() : value(0) {}
++			SMeldRange(float val) : value(val) {}
++
++			operator float() const { return value; }
++			operator float&() { return value; }
++			void operator=(const float other) { value = other; }
++			bool operator==(const SMeldRange& rhs) const { return value == rhs.value; }
++
++			float value;
++		};
++
++		template<int TMin, int TMax, int TStepsPerUnit>
++		inline void ReflectType(Schematyc::CTypeDesc<SMeldRange<TMin, TMax, TStepsPerUnit>>& desc)
++		{
++			desc.SetGUID("{6D0C2F4B-8A53-4E0E-9B7A-2C41E6F3A915}"_cry_guid);
++			desc.SetLabel("Range");
++		}
++
++		template<int TMin, int TMax, int TStepsPerUnit>
++		inline bool Serialize(Serialization::IArchive& archive, SMeldRange<TMin, TMax, TStepsPerUnit>& value, const char* szName, const char* szLabel)
++		{
++			return archive(Serialization::Range(value.value, float(TMin), float(TMax), 1.0f / float(TStepsPerUnit)), szName, szLabel);
++		}
++
++		//! Meld decal: placed like a decal over the seam between two or more models, it makes them look like one piece.
++		//! It is not a decal of the engine, it is only used like one (see CMeldDecalRenderNode).
++		//! It works like the soft depth test of the terrain layers, with every model in the role of the terrain: around
++		//! the line where two models intersect, the part of a model which is buried in the other one shows through the
++		//! surface of that one, with its own material at that very place. Nothing is moved and no surface is made up, so
++		//! models which only touch or lie next to each other are not changed: they have to intersect.
++		//!
++		//! The transform of the entity controls it:
++		//!   Position / Scale - the box in which this happens. Towards its sides the effect fades out.
++		//!   Rotation - turns the box, and sets the shares of the models: the one whose surfaces are more parallel to
++		//!   the decal (its Z axis is the normal) gets more. The materials themselves do not move with the rotation.
++		//! Blend Distance sets how far from the intersection line the materials reach into each other.
++		//!
++		//! The models have to use the Illum shader and must not have "Ignore Terrain Layer Blending" set.
++		class CMeldDecalComponent
++			: public IEntityComponent
++#ifndef RELEASE
++			, public IEntityComponentPreviewer
++#endif
++		{
++		protected:
++			friend CPlugin_CryDefaultEntities;
++			static void Register(Schematyc::CEnvRegistrationScope& componentScope);
++
++			// IEntityComponent
++			virtual void Initialize() final;
++			virtual void OnShutDown() final { Remove(); }
++
++			virtual void ProcessEvent(const SEntityEvent& event) final;
++			virtual Cry::Entity::EventFlags GetEventMask() const final;
++			// ~IEntityComponent
++
++#ifndef RELEASE
++			// IEntityComponentPreviewer
++			virtual IEntityComponentPreviewer* GetPreviewer() final { return this; }
++			virtual void SerializeProperties(Serialization::IArchive& archive) final {}
++			virtual void Render(const IEntity& entity, const IEntityComponent& component, SEntityPreviewContext& context) const final;
++			// ~IEntityComponentPreviewer
++#endif
++
++		public:
++			virtual ~CMeldDecalComponent() {}
++
++			static void ReflectType(Schematyc::CTypeDesc<CMeldDecalComponent>& desc)
++			{
++				desc.SetGUID("{579E89A9-E4C5-4831-B983-48D2F8559959}"_cry_guid);
++				desc.SetEditorCategory("Effects");
++				desc.SetLabel("Meld Decal");
++				desc.SetDescription("Makes the models inside its box look like one piece: around the lines where they intersect, their materials are blended into each other.");
++				desc.SetComponentFlags({ IEntityComponent::EFlags::Transform, IEntityComponent::EFlags::Socket, IEntityComponent::EFlags::Attach, IEntityComponent::EFlags::ClientOnly });
++
++				desc.AddMember(&CMeldDecalComponent::m_range, 'rang', "BlendDistance", "Blend Distance", "How far from the line where two models intersect their materials reach into each other, in meters", 0.15f);
++				desc.AddMember(&CMeldDecalComponent::m_opacity, 'opac', "Opacity", "Opacity", "Overall strength", 1.f);
++				desc.AddMember(&CMeldDecalComponent::m_diffuseOpacity, 'diff', "DiffuseOpacity", "Diffuse", "How much of the diffuse color is blended", 1.f);
++				desc.AddMember(&CMeldDecalComponent::m_normalOpacity, 'norm', "NormalOpacity", "Normal", "How much of the normals (normal maps) is blended", 1.f);
++				desc.AddMember(&CMeldDecalComponent::m_specularOpacity, 'spec', "SpecularOpacity", "Specular", "How much of smoothness and reflectance is blended", 1.f);
++				desc.AddMember(&CMeldDecalComponent::m_border, 'bord', "Border", "Border", "Outer part of the box in which the effect fades out", 0.3f);
++				desc.AddMember(&CMeldDecalComponent::m_angleInfluence, 'angi', "AngleInfluence", "Angle Influence", "0: the models get equal shares. 1: the model whose surfaces are more parallel to the decal gets more", 1.f);
++				desc.AddMember(&CMeldDecalComponent::m_angleSharpness, 'angs', "AngleSharpness", "Angle Sharpness", "Higher values make the more parallel model win faster", 1.f);
++			}
++
++			//! Creates or updates the overlay. Called automatically when the transform or a property changes.
++			virtual void Spawn();
++			virtual void Remove();
++
++			virtual void SetBlendDistance(float range) { m_range = range; }
++			float GetBlendDistance() const { return m_range; }
++
++			virtual void SetOpacity(float opacity) { m_opacity = opacity; }
++			float GetOpacity() const { return m_opacity; }
++
++			virtual void SetChannelOpacity(float diffuse, float normal, float specular) { m_diffuseOpacity = diffuse; m_normalOpacity = normal; m_specularOpacity = specular; }
++			virtual void SetBorder(float border) { m_border = border; }
++			virtual void SetWeighting(float angleInfluence, float angleSharpness) { m_angleInfluence = angleInfluence; m_angleSharpness = angleSharpness; }
++
++		protected:
++			// the last number is how many pixels of dragging change the value by 1
++			SMeldRange<0, 4, 500>  m_range = 0.15f;
++			SMeldRange<0, 1, 250>  m_opacity = 1.f;
++			SMeldRange<0, 1, 250>  m_diffuseOpacity = 1.f;
++			SMeldRange<0, 1, 250>  m_normalOpacity = 1.f;
++			SMeldRange<0, 1, 250>  m_specularOpacity = 1.f;
++			SMeldRange<0, 1, 250>  m_border = 0.3f;
++			SMeldRange<0, 1, 250>  m_angleInfluence = 1.f;
++			SMeldRange<0, 16, 25>  m_angleSharpness = 1.f;
++
++			// the overlay; drawn by the engine, owned by the component
++			std::unique_ptr<CMeldDecalRenderNode> m_pRenderNode;
++		};
++	}
++}
+diff --git a/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.cpp b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.cpp
+new file mode 100644
+index 00000000..0ba9fe07
+--- /dev/null
++++ b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.cpp
+@@ -0,0 +1,916 @@
++#include "StdAfx.h"
++#include "MeldDecalRenderNode.h"
++
++#include <Cry3DEngine/IStatObj.h>
++#include <CryMath/Cry_GeoOverlap.h>
++#include <CryRenderer/IRenderer.h>
++#include <CryRenderer/IRenderView.h>
++#include <CryRenderer/IShader.h>
++#include <CryRenderer/RenderObject.h>
++#include <CryRenderer/VertexFormats.h>
++#include <CrySystem/IConsole.h>
++
++#include <algorithm>
++#include <functional>
++
++namespace Cry
++{
++namespace DefaultComponents
++{
 +namespace
 +{
-+CryCriticalSection             g_meldNodesLock;
-+std::vector<CDecalRenderNode*> g_meldNodes;
-+
 +const char*  kMeldShaderName   = "MeldDecal";
 +const int    kMeldTessellation = 16;     // cells per axis of the box the triangles are cut into, so that big triangles can fade out too
 +const size_t kMeldMaxSources   = 4;
 +const size_t kMeldMaxVertices  = 200000; // limit for the geometry copied by one decal
++const uint32 kMeldQuerySlack   = 16;     // spare room in the buffer of a box query, see GetSources
 +
 +struct SMeldVertex
 +{
@@ -492,7 +585,7 @@ index 8bb44bf6..1ca1ae11 100644
 +
 +const int kMeldShaderParamCount = 6;
 +
-+void GetMeldShaderParamValues(const SDecalMeldProperties& properties, SMeldShaderParamValue* pValues)
++void GetMeldShaderParamValues(const SMeldDecalProperties& properties, SMeldShaderParamValue* pValues)
 +{
 +	pValues[0] = { "DecalDiffuseOpacity", clamp_tpl(properties.m_diffuse, 0.0f, 1.0f) };
 +	pValues[1] = { "DecalNormalOpacity", clamp_tpl(properties.m_normal, 0.0f, 1.0f) };
@@ -504,7 +597,7 @@ index 8bb44bf6..1ca1ae11 100644
 +
 +// Puts them into the resources an overlay material is created from. The material of the model does not have them,
 +// and a parameter which is not in this list can not be set later: the shader would keep its default.
-+void AddMeldShaderParams(SInputShaderResources& resources, const SDecalMeldProperties& properties)
++void AddMeldShaderParams(SInputShaderResources& resources, const SMeldDecalProperties& properties)
 +{
 +	SMeldShaderParamValue values[kMeldShaderParamCount];
 +	GetMeldShaderParamValues(properties, values);
@@ -533,7 +626,7 @@ index 8bb44bf6..1ca1ae11 100644
 +}
 +
 +// Changes them on an existing overlay material
-+void SetMeldShaderParams(SShaderItem& shaderItem, const SDecalMeldProperties& properties)
++void SetMeldShaderParams(SShaderItem& shaderItem, const SMeldDecalProperties& properties)
 +{
 +	if (!shaderItem.m_pShader || !shaderItem.m_pShaderResources)
 +		return;
@@ -548,75 +641,174 @@ index 8bb44bf6..1ca1ae11 100644
 +}
 +}
 +
-+void CDecalRenderNode::OnMeldGeometryChanged(const IRenderNode* pNode, const AABB& nodeBBox)
++CMeldDecalRenderNode::CMeldDecalRenderNode()
++	: m_matrix(IDENTITY)
++	, m_WSBBox(AABB::RESET)
++	, m_origin(ZERO)
++	, m_dirty(false)
++	, m_incomplete(false)
++	, m_retryFrameId(0)
 +{
-+	AUTO_LOCK(g_meldNodesLock);
++}
 +
-+	for (CDecalRenderNode* pDecal : g_meldNodes)
++CMeldDecalRenderNode::~CMeldDecalRenderNode()
++{
++	if (gEnv->p3DEngine)
 +	{
-+		if (pDecal->m_meldDirty)
-+			continue;
-+
-+		// either the node is inside the box now, or it was when the geometry was copied
-+		if (Overlap::AABB_AABB(pDecal->m_WSBBox, nodeBBox) ||
-+		    std::find(pDecal->m_meldSourceNodes.begin(), pDecal->m_meldSourceNodes.end(), pNode) != pDecal->m_meldSourceNodes.end())
-+		{
-+			pDecal->m_meldDirty = true;
-+		}
++		gEnv->p3DEngine->UnRegisterEntityDirect(this);
++		gEnv->p3DEngine->FreeRenderNodeState(this);
 +	}
 +}
 +
-+void CDecalRenderNode::SetMeldEnabled(bool bEnable)
++void CMeldDecalRenderNode::SetParams(const Matrix34& matrix, const SMeldDecalProperties& properties)
 +{
-+	if (m_meld == bEnable)
-+		return;
++	const bool bMaterialParams = properties.m_diffuse != m_properties.m_diffuse || properties.m_normal != m_properties.m_normal ||
++	                             properties.m_specular != m_properties.m_specular || properties.m_range != m_properties.m_range;
 +
-+	m_meld = bEnable;
++	m_matrix = matrix;
++	m_properties = properties;
 +
-+	AUTO_LOCK(g_meldNodesLock);
++	if (bMaterialParams)
++		UpdateMaterials();
 +
-+	if (bEnable)
-+	{
-+		g_meldNodes.push_back(this);
-+	}
-+	else
-+	{
-+		g_meldNodes.erase(std::remove(g_meldNodes.begin(), g_meldNodes.end(), this), g_meldNodes.end());
-+		m_meldSourceNodes.clear();
-+		m_meldMaterialCache.clear();
-+		FreeMeldLayers();
-+	}
++	// The overlay is drawn up to the blend distance in front of the box
++	m_WSBBox = GetRegionBox();
++	m_WSBBox.Expand(Vec3(max(m_properties.m_range, 0.0f)));
++
++	m_dirty = true;
++
++	gEnv->p3DEngine->RegisterEntity(this);
 +}
 +
-+void CDecalRenderNode::FreeMeldLayers()
++// only there to keep material dependent code paths valid, the overlay uses the materials of the models
++IMaterial* CMeldDecalRenderNode::GetMaterial(Vec3* pHitPos) const
 +{
-+	m_meldLayers.clear();
++	return gEnv->p3DEngine->GetMaterialManager()->GetDefaultMaterial();
 +}
 +
-+// The box of the decal. The overlay is drawn up to the blend distance in front of it.
-+AABB CDecalRenderNode::GetMeldBBox() const
++float CMeldDecalRenderNode::GetMaxViewDist() const
++{
++	static ICVar* const pViewDistMin = gEnv->pConsole->GetCVar("e_ViewDistMin");
++	static ICVar* const pViewDistRatio = gEnv->pConsole->GetCVar("e_ViewDistRatio");
++
++	const float viewDistMin = pViewDistMin ? pViewDistMin->GetFVal() : 0.0f;
++	const float viewDistRatio = pViewDistRatio ? pViewDistRatio->GetFVal() : 100.0f;
++
++	const float scale = max(max(m_matrix.GetColumn0().GetLength(), m_matrix.GetColumn1().GetLength()), m_matrix.GetColumn2().GetLength());
++
++	return max(viewDistMin, scale * 0.75f * viewDistRatio * GetViewDistRatioNormilized());
++}
++
++void CMeldDecalRenderNode::OffsetPosition(const Vec3& delta)
++{
++	if (m_pTempData)
++		m_pTempData->OffsetPosition(delta);
++
++	m_matrix.SetTranslation(m_matrix.GetTranslation() + delta);
++	m_WSBBox.Move(delta);
++	m_dirty = true;
++}
++
++// The box of the decal
++AABB CMeldDecalRenderNode::GetRegionBox() const
 +{
 +	AABB box;
-+	box.SetTransformedAABB(m_Matrix, AABB(-Vec3(1, 1, 1), Vec3(1, 1, 1)));
-+	box.Expand(Vec3(max(m_meldProperties.m_range, 0.0f)));
++	box.SetTransformedAABB(m_matrix, AABB(-Vec3(1, 1, 1), Vec3(1, 1, 1)));
 +	return box;
 +}
 +
-+// The blend distance and the channel amounts are parameters of the overlay materials
-+void CDecalRenderNode::UpdateMeldMaterials()
++// The models which take part: the brushes and the meshes of entities whose bounds touch the box.
++// states tells what the overlay depends on, in an order which stays the same as long as nothing changes.
++void CMeldDecalRenderNode::GetSources(std::vector<IRenderNode*>& nodes, std::vector<SSourceState>& states) const
 +{
-+	for (auto& entry : m_meldMaterialCache)
++	nodes.clear();
++	states.clear();
++
++	I3DEngine* p3DEngine = gEnv->p3DEngine;
++	const AABB regionBox = GetRegionBox();
++
++	const EERType meshNodeTypes[] = { eERType_Brush, eERType_MovableBrush };
++	for (EERType nodeType : meshNodeTypes)
++	{
++		// The query copies all it finds and can not be told how much fits, so the buffer is made for the count
++		// it reports first, and a bit more.
++		const uint32 count = p3DEngine->GetObjectsByTypeInBox(nodeType, regionBox);
++		if (count == 0)
++			continue;
++
++		const size_t first = nodes.size();
++		nodes.resize(first + count + kMeldQuerySlack);
++		const uint32 found = p3DEngine->GetObjectsByTypeInBox(nodeType, regionBox, &nodes[first]);
++		nodes.resize(first + min(found, count + kMeldQuerySlack));
++	}
++
++	nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [&regionBox](IRenderNode* pNode)
++	{
++		if (pNode->GetRndFlags() & (ERF_HIDDEN | ERF_COLLISION_PROXY | ERF_RAYCAST_PROXY))
++			return true;
++
++		return !Overlap::AABB_AABB(pNode->GetBBox(), regionBox);
++	}), nodes.end());
++
++	std::sort(nodes.begin(), nodes.end(), std::less<IRenderNode*>());
++
++	states.reserve(nodes.size());
++	for (IRenderNode* pNode : nodes)
++	{
++		Matrix34A nodeMatrix;
++		nodeMatrix.SetIdentity();
++		IStatObj* pStatObj = pNode->GetEntityStatObj(0, &nodeMatrix);
++
++		IMaterial* pMaterial = pNode->GetMaterial();
++		if (!pMaterial && pStatObj)
++			pMaterial = pStatObj->GetMaterial();
++
++		SSourceState state;
++		state.pNode = pNode;
++		state.pStatObj = pStatObj;
++		state.pMaterial = pMaterial;
++		state.matrix = Matrix34(nodeMatrix);
++		states.push_back(state);
++	}
++}
++
++// Tells if a model was added, moved or removed, or got another mesh or material, since the overlay was made
++bool CMeldDecalRenderNode::HaveSourcesChanged() const
++{
++	std::vector<IRenderNode*> nodes;
++	std::vector<SSourceState> states;
++	GetSources(nodes, states);
++
++	if (states.size() != m_sourceStates.size())
++		return true;
++
++	for (size_t i = 0; i < states.size(); ++i)
++	{
++		const SSourceState& a = states[i];
++		const SSourceState& b = m_sourceStates[i];
++
++		if (a.pNode != b.pNode || a.pStatObj != b.pStatObj || a.pMaterial != b.pMaterial || memcmp(&a.matrix, &b.matrix, sizeof(Matrix34)) != 0)
++			return true;
++	}
++
++	return false;
++}
++
++// The blend distance and the channel amounts are parameters of the overlay materials
++void CMeldDecalRenderNode::UpdateMaterials()
++{
++	for (auto& entry : m_materialCache)
 +	{
 +		if (entry.second)
-+			SetMeldShaderParams(entry.second->GetShaderItem(), m_meldProperties);
++			SetMeldShaderParams(entry.second->GetShaderItem(), m_properties);
 +	}
 +}
 +
 +// Returns a variant of the material of a model which can be drawn as the overlay: same textures and parameters, but
 +// with the MeldDecal shader, blended by vertex alpha like a decal. The variants are kept, creating them is not cheap.
-+IMaterial* CDecalRenderNode::GetMeldLayerMaterial(IMaterial* pSourceMaterial)
++IMaterial* CMeldDecalRenderNode::GetLayerMaterial(IMaterial* pSourceMaterial)
 +{
-+	for (const auto& entry : m_meldMaterialCache)
++	for (const auto& entry : m_materialCache)
 +	{
 +		if (entry.first == pSourceMaterial)
 +			return entry.second;
@@ -625,7 +817,7 @@ index 8bb44bf6..1ca1ae11 100644
 +	_smart_ptr<IMaterial> pLayerMaterial;
 +	const char* szReason = "its shader is not Illum";
 +
-+	IRenderer* pRenderer = GetRenderer();
++	IRenderer* pRenderer = gEnv->pRenderer;
 +	const SShaderItem& sourceItem = pSourceMaterial->GetShaderItem();
 +
 +	const bool bIllum = pRenderer && sourceItem.m_pShader && sourceItem.m_pShaderResources && !stricmp(sourceItem.m_pShader->GetName(), "Illum");
@@ -686,17 +878,17 @@ index 8bb44bf6..1ca1ae11 100644
 +			// this slot is the opacity map of the decal in the overlay shader, what the model has there is something else
 +			pInputResources->m_Textures[EFTT_OPACITY].Reset();
 +
-+			AddMeldShaderParams(*pInputResources, m_meldProperties);
++			AddMeldShaderParams(*pInputResources, m_properties);
 +
 +			SShaderItem layerItem = pRenderer->EF_LoadShaderItem(kMeldShaderName, false, 0, pInputResources, maskGen);
 +
 +			if (layerItem.m_pShader && layerItem.m_pShaderResources && !(layerItem.m_pShader->GetFlags() & EF_NOTFOUND))
 +			{
-+				SetMeldShaderParams(layerItem, m_meldProperties);
++				SetMeldShaderParams(layerItem, m_properties);
 +
-+				CMatInfo* pMatInfo = ((CMatInfo*)pSourceMaterial)->Clone(nullptr);
-+				pMatInfo->AssignShaderItem(layerItem);
-+				pLayerMaterial = pMatInfo;
++				pLayerMaterial = gEnv->p3DEngine->GetMaterialManager()->CloneMaterial(pSourceMaterial);
++				if (pLayerMaterial)
++					pLayerMaterial->AssignShaderItem(layerItem);
 +			}
 +			else
 +			{
@@ -707,27 +899,26 @@ index 8bb44bf6..1ca1ae11 100644
 +	}
 +
 +	if (!pLayerMaterial)
-+		Warning("Meld decal: material '%s' is left out, %s", pSourceMaterial->GetName(), szReason);
++		CryWarning(VALIDATOR_MODULE_3DENGINE, VALIDATOR_WARNING, "Meld decal: material '%s' is left out, %s", pSourceMaterial->GetName(), szReason);
 +
-+	m_meldMaterialCache.push_back(std::make_pair(_smart_ptr<IMaterial>(pSourceMaterial), pLayerMaterial));
++	m_materialCache.push_back(std::make_pair(_smart_ptr<IMaterial>(pSourceMaterial), pLayerMaterial));
 +	return pLayerMaterial;
 +}
 +
-+void CDecalRenderNode::BuildMeldLayers()
++void CMeldDecalRenderNode::BuildLayers()
 +{
-+	FUNCTION_PROFILER_3DENGINE;
++	m_layers.clear();
++	m_sourceStates.clear();
++	m_dirty = false;
++	m_incomplete = false;
 +
-+	FreeMeldLayers();
-+	m_meldDirty = false;
-+	m_meldIncomplete = false;
++	const SMeldDecalProperties& properties = m_properties;
 +
-+	const SDecalMeldProperties& properties = m_meldProperties;
-+
-+	std::vector<const IRenderNode*> sourceNodes;
++	std::vector<IRenderNode*> nodes;
 +	std::vector<SMeldSource> sources;
 +
-+	IRenderer* pRenderer = GetRenderer();
-+	const Matrix34 localToWorld = m_Matrix;
++	IRenderer* pRenderer = gEnv->pRenderer;
++	const Matrix34 localToWorld = m_matrix;
 +	const Vec3 center = localToWorld.GetTranslation();
 +	const Vec3 decalNormal = localToWorld.GetColumn2().GetNormalizedSafe(Vec3(0, 0, 1));
 +
@@ -736,30 +927,13 @@ index 8bb44bf6..1ca1ae11 100644
 +		// Everything is done relative to the center of the decal: the copies have to lie exactly on their models
 +		const Matrix33 relToLocal = Matrix33(localToWorld).GetInverted();
 +
-+		AABB regionBox;
-+		regionBox.SetTransformedAABB(localToWorld, AABB(-Vec3(1, 1, 1), Vec3(1, 1, 1)));
-+
-+		PodArray<IRenderNode*> lstObjects;
-+		const EERType meshNodeTypes[] = { eERType_Brush, eERType_MovableBrush };
-+		for (EERType nodeType : meshNodeTypes)
-+		{
-+			C3DEngine::GetObjectsByTypeGlobal(lstObjects, nodeType, &regionBox);
-+			if (GetVisAreaManager())
-+				GetVisAreaManager()->GetObjectsByType(lstObjects, nodeType, &regionBox);
-+		}
++		GetSources(nodes, m_sourceStates);
 +
 +		SMeldScratch scratch;
 +		size_t vertexCount = 0;
 +
-+		for (int i = 0; i < lstObjects.Count(); ++i)
++		for (IRenderNode* pNode : nodes)
 +		{
-+			IRenderNode* pNode = lstObjects[i];
-+			if (pNode->GetRndFlags() & (ERF_HIDDEN | ERF_COLLISION_PROXY | ERF_RAYCAST_PROXY))
-+				continue;
-+
-+			if (!Overlap::AABB_AABB(pNode->GetBBox(), regionBox))
-+				continue;
-+
 +			Matrix34A nodeMatrix;
 +			nodeMatrix.SetIdentity();
 +			IStatObj* pStatObj = pNode->GetEntityStatObj(0, &nodeMatrix);
@@ -798,7 +972,7 @@ index 8bb44bf6..1ca1ae11 100644
 +
 +			// not streamed in yet: try again later
 +			if (!bHasMesh)
-+				m_meldIncomplete = true;
++				m_incomplete = true;
 +
 +			bool bHasTriangles = false;
 +			for (const SMeldPiece& piece : source.pieces)
@@ -807,17 +981,11 @@ index 8bb44bf6..1ca1ae11 100644
 +			if (bHasTriangles)
 +			{
 +				sources.push_back(std::move(source));
-+				sourceNodes.push_back(pNode);
 +			}
 +		}
 +
 +		if (vertexCount >= kMeldMaxVertices)
-+			Warning("Meld decal at (%.1f, %.1f, %.1f) covers too much geometry, it is incomplete. Make it smaller or split it.", m_pos.x, m_pos.y, m_pos.z);
-+	}
-+
-+	{
-+		AUTO_LOCK(g_meldNodesLock);
-+		m_meldSourceNodes.swap(sourceNodes);
++			CryWarning(VALIDATOR_MODULE_3DENGINE, VALIDATOR_WARNING, "Meld decal at (%.1f, %.1f, %.1f) covers too much geometry, it is incomplete. Make it smaller or split it.", center.x, center.y, center.z);
 +	}
 +
 +	if (sources.empty())
@@ -834,7 +1002,7 @@ index 8bb44bf6..1ca1ae11 100644
 +
 +		for (SMeldPiece& piece : source.pieces)
 +		{
-+			piece.pLayerMaterial = piece.triangles.empty() ? nullptr : GetMeldLayerMaterial(piece.pMaterial);
++			piece.pLayerMaterial = piece.triangles.empty() ? nullptr : GetLayerMaterial(piece.pMaterial);
 +			if (!piece.pLayerMaterial)
 +				continue;
 +
@@ -882,7 +1050,7 @@ index 8bb44bf6..1ca1ae11 100644
 +	// The layers are drawn one over the other, the model with the biggest weight first
 +	std::stable_sort(sources.begin(), sources.end(), [](const SMeldSource& a, const SMeldSource& b) { return a.weight > b.weight; });
 +
-+	m_meldOrigin = center;
++	m_origin = center;
 +
 +	const float opacity = clamp_tpl(properties.m_opacity, 0.0f, 1.0f);
 +
@@ -968,16 +1136,16 @@ index 8bb44bf6..1ca1ae11 100644
 +			pRenderMesh->SetChunk(piece.pLayerMaterial, 0, int(vertices.size()), 0, int(indices.size()), 1.0f);
 +			pRenderMesh->SetBBox(meshBox.min, meshBox.max);
 +
-+			SMeldLayer layer;
++			SLayer layer;
 +			layer.pMaterial = piece.pLayerMaterial;
 +			layer.pRenderMesh = pRenderMesh;
 +			layer.sortOffset = int(sourceId);
-+			m_meldLayers.push_back(layer);
++			m_layers.push_back(layer);
 +		}
 +	}
 +}
 +
-+void CDecalRenderNode::RenderMeld(const SRendParams& rParam, const SRenderingPassInfo& passInfo)
++void CMeldDecalRenderNode::Render(const SRendParams& rParam, const SRenderingPassInfo& passInfo)
 +{
 +	if (passInfo.IsShadowPass())
 +		return;
@@ -986,416 +1154,160 @@ index 8bb44bf6..1ca1ae11 100644
 +	{
 +		const uint32 frameId = passInfo.GetMainFrameID();
 +
-+		if (m_meldIncomplete && frameId >= m_meldRetryFrameId)
-+			m_meldDirty = true;
++		if (m_incomplete && frameId >= m_retryFrameId)
++			m_dirty = true;
 +
-+		if (m_meldDirty)
++		if (!m_dirty && HaveSourcesChanged())
++			m_dirty = true;
++
++		if (m_dirty)
 +		{
-+			BuildMeldLayers();
-+			m_meldRetryFrameId = frameId + 30;
++			BuildLayers();
++			m_retryFrameId = frameId + 30;
 +		}
 +	}
 +
-+	for (const SMeldLayer& layer : m_meldLayers)
++	for (const SLayer& layer : m_layers)
 +	{
-+		CRenderObject* pObj = GetIdentityCRenderObject(passInfo);
++		CRenderObject* pObj = passInfo.GetIRenderView()->AllocateTemporaryRenderObject();
 +		if (!pObj)
 +			return;
 +
-+		pObj->SetMatrix(Matrix34::CreateTranslationMat(m_meldOrigin));
++		pObj->SetMatrix(Matrix34::CreateTranslationMat(m_origin));
 +		pObj->m_ObjFlags |= FOB_TRANS_TRANSLATE | FOB_DECAL | FOB_INSHADOW;
 +		pObj->m_ObjFlags |= FOB_ALLOW_TERRAIN_LAYER_BLEND | FOB_ALLOW_DECAL_BLEND;
 +		pObj->m_fDistance = rParam.fDistance;
 +		pObj->SetAmbientColor(rParam.AmbientColor);
-+		pObj->m_nSort = m_decalProperties.m_sortPrio + layer.sortOffset; // the copies of the models have to be drawn in their order
++		pObj->m_nSort = layer.sortOffset; // the copies of the models have to be drawn in their order
 +
 +		layer.pRenderMesh->AddRenderElements(layer.pMaterial, pObj, passInfo, EFSLIST_GENERAL, 1);
 +	}
 +}
-diff --git a/Code/CryEngine/Cry3DEngine/DecalRenderNode.h b/Code/CryEngine/Cry3DEngine/DecalRenderNode.h
-index 42b48024..942f0e81 100644
---- a/Code/CryEngine/Cry3DEngine/DecalRenderNode.h
-+++ b/Code/CryEngine/Cry3DEngine/DecalRenderNode.h
-@@ -12,6 +12,7 @@ public:
- 	virtual const SDecalProperties* GetDecalProperties() const override;
- 	virtual const Matrix34&         GetMatrix() const override { return m_Matrix; }
- 	virtual void                    CleanUpOldDecals() override;
-+	virtual void                    SetMeldProperties(const SDecalMeldProperties* pProperties) override;
- 	// ~IDecalRenderNode
- 
- 	// IRenderNode
-@@ -50,6 +51,9 @@ public:
- 
- 	// SetMatrix only supports changing position, this will do the full transform
- 	void SetMatrixFull(const Matrix34& mat);
++}
++}
+diff --git a/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.h b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.h
+new file mode 100644
+index 00000000..95dd72a3
+--- /dev/null
++++ b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalRenderNode.h
+@@ -0,0 +1,118 @@
++#pragma once
 +
-+	// Called when a mesh render node was added, moved or removed: meld decals touching it have to copy the geometry again
-+	static void OnMeldGeometryChanged(const IRenderNode* pNode, const AABB& nodeBBox);
- public:
- 	CDecalRenderNode();
- 	void RequestUpdate() { m_updateRequested = true; DeleteDecals(); }
-@@ -66,6 +70,22 @@ private:
- 	void CreateDecalOnStaticObjects();
- 	void CreateDecalOnTerrain();
- 
-+	// Meld decal: an overlay made of the triangles of the models inside the box, one mesh per model and material
-+	struct SMeldLayer
++#include <Cry3DEngine/I3DEngine.h>
++#include <Cry3DEngine/IRenderNode.h>
++#include <Cry3DEngine/IMaterial.h>
++#include <CryRenderer/IRenderMesh.h>
++
++#include <vector>
++
++namespace Cry
++{
++namespace DefaultComponents
++{
++//! Parameters of a meld decal, see CMeldDecalRenderNode.
++struct SMeldDecalProperties
++{
++	float m_opacity        = 1.0f;  //!< Overall strength.
++	float m_range          = 0.15f; //!< Blend distance: how far from the line where two models intersect their materials reach into each other, in meters.
++	float m_border         = 0.3f;  //!< Outer part of the box in which the effect fades out.
++	float m_angleInfluence = 1.0f;  //!< 0: the models get equal shares. 1: the model whose surfaces are more parallel to the decal gets more.
++	float m_angleSharpness = 1.0f;  //!< Higher values make the more parallel model win faster.
++	float m_diffuse        = 1.0f;  //!< How much of the diffuse color is blended.
++	float m_normal         = 1.0f;  //!< How much of the normals (normal maps) is blended.
++	float m_specular       = 1.0f;  //!< How much of smoothness and reflectance is blended.
++};
++
++//! Makes the models inside its box look like one piece around the lines where they intersect. It works like the
++//! soft depth test of the terrain layers (%SOFT_DEPTH_TEST in Terrain.cfx), with every model in the role of the terrain:
++//!
++//! The triangles of the models inside the box are copied and drawn again, where they are, as an overlay into the
++//! G-buffer, with the material and the texture coordinates of their model. The shader of the overlay (MeldDecal.cfx,
++//! Illum with a soft depth test) depth tests them as if they were closer to the camera, so they also cover what lies up
++//! to the blend distance in front of them, and fades them by how close the two surfaces are. So the part of a model
++//! which is buried in another model shows through the surface of that model: fully at the intersection line, not at all
++//! one blend distance away from it. No geometry is moved or made up, and where nothing intersects nothing changes.
++//!
++//!   box (the unit box in the matrix) - where this happens. The overlay fades out towards the sides of the box.
++//!   blend distance                   - how far from the intersection line the materials reach into each other
++//!   rotation                         - only the shares of the models: the one whose surfaces are more parallel to the
++//!                                      Z axis of the matrix gets more. At an intersection line both sides show the
++//!                                      same mix, by these shares.
++//!
++//! A copy also covers the model it was copied from, where it draws the same material over itself. The alpha of the
++//! layers is set with that in mind (see BuildLayers), which is why the overlay has to look exactly like the model.
++//!
++//! It is not a decal of the engine, it is only used like one: a render node of its own, which needs nothing but the
++//! public interfaces of the engine and the MeldDecal shader. It is created, changed and deleted on the main thread,
++//! which is also where it is drawn.
++class CMeldDecalRenderNode final : public IRenderNode
++{
++public:
++	CMeldDecalRenderNode();
++	virtual ~CMeldDecalRenderNode();
++
++	//! Sets the box and the parameters and puts the node into the scene. The overlay is made again the next time it is drawn.
++	void SetParams(const Matrix34& matrix, const SMeldDecalProperties& properties);
++
++	// IRenderNode
++	virtual EERType          GetRenderNodeType() const override                 { return eERType_GameEffect; }
++	virtual const char*      GetEntityClassName() const override                { return "MeldDecal"; }
++	virtual const char*      GetName() const override                           { return "MeldDecal"; }
++	virtual Vec3             GetPos(bool bWorldOnly = true) const override      { return m_matrix.GetTranslation(); }
++	virtual void             Render(const SRendParams& rParam, const SRenderingPassInfo& passInfo) override;
++	virtual IPhysicalEntity* GetPhysics() const override                        { return nullptr; }
++	virtual void             SetPhysics(IPhysicalEntity*) override              {}
++	virtual void             SetMaterial(IMaterial* pMat) override              {}
++	virtual IMaterial*       GetMaterial(Vec3* pHitPos = nullptr) const override;
++	virtual IMaterial*       GetMaterialOverride() const override               { return nullptr; }
++	virtual float            GetMaxViewDist() const override;
++	virtual void             GetMemoryUsage(ICrySizer* pSizer) const override   {}
++	virtual const AABB       GetBBox() const override                           { return m_WSBBox; }
++	virtual void             FillBBox(AABB& aabb) const override                { aabb = m_WSBBox; }
++	virtual void             SetBBox(const AABB& WSBBox) override               { m_WSBBox = WSBBox; }
++	virtual void             OffsetPosition(const Vec3& delta) override;
++	// the engine must not delete it when a level is unloaded, it belongs to the component
++	virtual bool             IsAllocatedOutsideOf3DEngineDLL() override         { return true; }
++	// ~IRenderNode
++
++private:
++	// An overlay made of the triangles of the models inside the box, one mesh per model and material
++	struct SLayer
 +	{
 +		_smart_ptr<IMaterial>   pMaterial;   // variant of the model's material which can be drawn as an overlay blended by vertex alpha
 +		_smart_ptr<IRenderMesh> pRenderMesh;
 +		int                     sortOffset;  // copies of the same model share one, models are drawn in their order
 +	};
 +
-+	void       SetMeldEnabled(bool bEnable);
-+	void       BuildMeldLayers();
-+	void       FreeMeldLayers();
-+	AABB       GetMeldBBox() const;
-+	void       UpdateMeldMaterials();
-+	IMaterial* GetMeldLayerMaterial(IMaterial* pSourceMaterial);
-+	void       RenderMeld(const SRendParams& rParam, const SRenderingPassInfo& passInfo);
++	// What the overlay was made from. Only compared, to see when it has to be made again.
++	struct SSourceState
++	{
++		const IRenderNode* pNode;
++		const IStatObj*    pStatObj;
++		const IMaterial*   pMaterial;
++		Matrix34           matrix;
++	};
 +
- private:
- 	Vec3                  m_pos;
- 	AABB                  m_localBounds;
-@@ -79,6 +99,15 @@ private:
- 	uint32                m_nLastRenderedFrameId;
- 	uint16                m_nLayerId;
- 	IPhysicalEntity*      m_physEnt;
-+	bool                  m_meld;
-+	SDecalMeldProperties  m_meldProperties;
-+	std::vector<SMeldLayer> m_meldLayers;
-+	std::vector<std::pair<_smart_ptr<IMaterial>, _smart_ptr<IMaterial>>> m_meldMaterialCache; // source material -> overlay variant
-+	std::vector<const IRenderNode*> m_meldSourceNodes; // nodes the geometry was copied from, only compared, never dereferenced
-+	Vec3                  m_meldOrigin;
-+	bool                  m_meldDirty;
-+	bool                  m_meldIncomplete;   // a model had no mesh yet (streaming), the build is repeated later
-+	uint32                m_meldRetryFrameId;
- 
- public:
- 	static int m_nFillBigDecalIndicesCounter;
-diff --git a/Code/CryEngine/CryCommon/Cry3DEngine/IRenderNode.h b/Code/CryEngine/CryCommon/Cry3DEngine/IRenderNode.h
-index 4ea22484..265fe048 100644
---- a/Code/CryEngine/CryCommon/Cry3DEngine/IRenderNode.h
-+++ b/Code/CryEngine/CryCommon/Cry3DEngine/IRenderNode.h
-@@ -1014,6 +1014,20 @@ struct SDecalProperties
- 	const char*     m_pMaterialName;
- };
- 
-+//! Parameters of a meld decal, see IDecalRenderNode::SetMeldProperties.
-+//! Kept apart from SDecalProperties so that the layout of that struct stays as it is.
-+struct SDecalMeldProperties
-+{
-+	float m_opacity        = 1.0f;  //!< Overall strength.
-+	float m_range          = 0.15f; //!< Blend distance in meters: how far from the line where two models intersect their materials reach into each other.
-+	float m_border         = 0.3f;  //!< Outer part of the box of the decal in which the effect fades out.
-+	float m_angleInfluence = 1.0f;  //!< 0: the models get equal shares. 1: the model whose surfaces are more parallel to the decal gets more.
-+	float m_angleSharpness = 1.0f;  //!< Exponent applied to the angle based weights.
-+	float m_diffuse        = 1.0f;  //!< How much of the albedo is blended.
-+	float m_normal         = 1.0f;  //!< How much of the normals (normal maps included) is blended.
-+	float m_specular       = 1.0f;  //!< How much of smoothness and reflectance is blended.
++	AABB       GetRegionBox() const;
++	void       GetSources(std::vector<IRenderNode*>& nodes, std::vector<SSourceState>& states) const;
++	bool       HaveSourcesChanged() const;
++	void       BuildLayers();
++	void       UpdateMaterials();
++	IMaterial* GetLayerMaterial(IMaterial* pSourceMaterial);
++
++private:
++	Matrix34             m_matrix;
++	AABB                 m_WSBBox;
++	SMeldDecalProperties m_properties;
++
++	std::vector<SLayer>                                                  m_layers;
++	std::vector<std::pair<_smart_ptr<IMaterial>, _smart_ptr<IMaterial>>> m_materialCache; // source material -> overlay variant
++	std::vector<SSourceState>                                            m_sourceStates;
++	Vec3                 m_origin;
++	bool                 m_dirty;
++	bool                 m_incomplete;   // a model had no mesh yet (streaming), the build is repeated later
++	uint32               m_retryFrameId;
 +};
-+
- //! Interface to the Decal Render Node object.
- struct IDecalRenderNode : public IRenderNode
- {
-@@ -1023,6 +1037,15 @@ struct IDecalRenderNode : public IRenderNode
- 	virtual const Matrix34&         GetMatrix() const = 0;
- 	virtual void                    CleanUpOldDecals() = 0;
- 	// </interfuscator:shuffle>
-+
-+	//! Turns the decal into a meld decal (or back into a regular one with nullptr). Has to be called before SetDecalProperties.
-+	//! A meld decal projects no material of its own. It makes the models inside its box look like one piece around the lines where
-+	//! they intersect: their triangles are drawn again as an overlay, with their own material and texture coordinates and a soft depth
-+	//! test like the one of the terrain layers, so that the buried part of a model shows through the surface of the other model near
-+	//! the intersection line. The box sets where this happens, SDecalMeldProperties::m_range how far from the line, and the rotation
-+	//! of the decal only the shares of the models (the one more parallel to it gets more).
-+	//! Declared last on purpose: keeps the vtable slots of the methods above unchanged.
-+	virtual void SetMeldProperties(const SDecalMeldProperties* pProperties) = 0;
- };
- 
- //! Interface to the Water Volume Render Node object.
-diff --git a/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt b/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt
-index 9fe6b76a..60191505 100644
---- a/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt
-+++ b/Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt
-@@ -71,6 +71,8 @@ add_sources("CryDefaultEntities_uber_0.cpp"
- 		"DefaultComponents/Effects/FogComponent.h"
- 		"DefaultComponents/Effects/DecalComponent.cpp"
- 		"DefaultComponents/Effects/DecalComponent.h"
-+		"DefaultComponents/Effects/MeldDecalComponent.cpp"
-+		"DefaultComponents/Effects/MeldDecalComponent.h"
- 		"DefaultComponents/Effects/WaterRippleComponent.cpp"
- 		"DefaultComponents/Effects/WaterRippleComponent.h"
- 		"DefaultComponents/Effects/RainComponent.cpp"
-diff --git a/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.cpp b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.cpp
-new file mode 100644
-index 00000000..d8db8073
---- /dev/null
-+++ b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.cpp
-@@ -0,0 +1,127 @@
-+#include "StdAfx.h"
-+#include "MeldDecalComponent.h"
-+
-+#include <Cry3DEngine/IRenderNode.h>
-+#include <CryRenderer/IRenderAuxGeom.h>
-+
-+namespace Cry
-+{
-+namespace DefaultComponents
-+{
-+void CMeldDecalComponent::Register(Schematyc::CEnvRegistrationScope& componentScope)
-+{
 +}
-+
-+void CMeldDecalComponent::Initialize()
-+{
-+	Spawn();
-+}
-+
-+void CMeldDecalComponent::ProcessEvent(const SEntityEvent& event)
-+{
-+	switch (event.event)
-+	{
-+	case ENTITY_EVENT_XFORM:
-+	case ENTITY_EVENT_COMPONENT_PROPERTY_CHANGED:
-+		{
-+			Spawn();
-+		}
-+		break;
-+	}
-+}
-+
-+Cry::Entity::EventFlags CMeldDecalComponent::GetEventMask() const
-+{
-+	Cry::Entity::EventFlags bitFlags = ENTITY_EVENT_XFORM;
-+	bitFlags |= ENTITY_EVENT_COMPONENT_PROPERTY_CHANGED;
-+
-+	return bitFlags;
-+}
-+
-+void CMeldDecalComponent::Spawn()
-+{
-+	const int32 slotId = GetOrMakeEntitySlotId();
-+	IDecalRenderNode* pRenderNode = static_cast<IDecalRenderNode*>(m_pEntity->GetSlotRenderNode(slotId));
-+	if (pRenderNode == nullptr)
-+	{
-+		pRenderNode = static_cast<IDecalRenderNode*>(gEnv->p3DEngine->CreateRenderNode(eERType_Decal));
-+	}
-+
-+	bool bSelected, bHighlighted;
-+	m_pEntity->GetEditorObjectInfo(bSelected, bHighlighted);
-+
-+	uint64 renderFlags = ERF_PROCEDURAL;
-+
-+	if (bSelected)
-+	{
-+		renderFlags |= ERF_SELECTED;
-+	}
-+
-+	if (m_pEntity->IsHidden())
-+	{
-+		renderFlags |= ERF_HIDDEN;
-+	}
-+
-+	pRenderNode->SetRndFlags(renderFlags);
-+
-+	const Matrix34& slotTransform = m_pEntity->GetSlotWorldTM(slotId);
-+
-+	SDecalProperties decalProperties;
-+	decalProperties.m_projectionType = SDecalProperties::ePlanar;
-+	decalProperties.m_pos = slotTransform.TransformPoint(Vec3(0, 0, 0));
-+	decalProperties.m_normal = slotTransform.TransformVector(Vec3(0, 0, 1));
-+	decalProperties.m_pMaterialName = nullptr;  // meld decals use the materials of the models under them
-+	decalProperties.m_radius = 1.0f;
-+	decalProperties.m_explicitRightUpFront = Matrix33(slotTransform);  // keeps the scale: the box of the decal is the unit box in this transform
-+	decalProperties.m_sortPrio = 0;
-+	decalProperties.m_deferred = true;
-+	decalProperties.m_depth = 1.0f;
-+
-+	SDecalMeldProperties meldProperties;
-+	meldProperties.m_opacity = m_opacity;
-+	meldProperties.m_range = max(m_range.value, 0.001f);
-+	meldProperties.m_border = max(m_border.value, 0.01f);
-+	meldProperties.m_angleInfluence = m_angleInfluence;
-+	meldProperties.m_angleSharpness = max(m_angleSharpness.value, 0.05f);
-+	meldProperties.m_diffuse = m_diffuseOpacity;
-+	meldProperties.m_normal = m_normalOpacity;
-+	meldProperties.m_specular = m_specularOpacity;
-+
-+	// has to come first: SetDecalProperties() sets up material, matrix and bounds according to it
-+	pRenderNode->SetMeldProperties(&meldProperties);
-+	pRenderNode->SetDecalProperties(decalProperties);
-+	pRenderNode->SetMatrix(slotTransform);
-+
-+	m_pEntity->SetSlotRenderNode(slotId, pRenderNode);
-+}
-+
-+void CMeldDecalComponent::Remove()
-+{
-+	FreeEntitySlot();
-+}
-+
-+#ifndef RELEASE
-+void CMeldDecalComponent::Render(const IEntity& entity, const IEntityComponent& component, SEntityPreviewContext& context) const
-+{
-+	if (context.bSelected)
-+	{
-+		const ColorB color = context.debugDrawInfo.color;
-+		const ColorB areaColor = ColorB(255, 160, 0);
-+
-+		const Matrix34 volumeTransform = m_pEntity->GetSlotWorldTM(GetEntitySlotId());
-+
-+		IRenderAuxGeom* pAuxRenderer = gEnv->pAuxGeomRenderer;
-+
-+		// The box in which the models are melded, and its inner part where the effect has its full strength
-+		const float inner = 1.0f - clamp_tpl(m_border.value, 0.01f, 1.0f);
-+		pAuxRenderer->DrawAABB(AABB(Vec3(-1, -1, -1), Vec3(1, 1, 1)), volumeTransform, false, color, eBBD_Faceted);
-+		pAuxRenderer->DrawAABB(AABB(Vec3(-inner, -inner, -inner), Vec3(inner, inner, inner)), volumeTransform, false, areaColor, eBBD_Faceted);
-+
-+		// Normal of the decal: the model whose surfaces face it more gets the bigger share
-+		const Vec3 center = volumeTransform.GetTranslation();
-+		pAuxRenderer->DrawLine(center, areaColor, center + volumeTransform.GetColumn2(), areaColor, 3.0f);
-+	}
-+}
-+#endif
-+}
-+}
-diff --git a/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.h b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.h
-new file mode 100644
-index 00000000..4d871451
---- /dev/null
-+++ b/Code/CryPlugins/CryDefaultEntities/Module/DefaultComponents/Effects/MeldDecalComponent.h
-@@ -0,0 +1,131 @@
-+#pragma once
-+
-+#include <CryRenderer/IRenderer.h>
-+#include <CryRenderer/IShader.h>
-+
-+#include <CrySchematyc/MathTypes.h>
-+#include <CrySchematyc/Env/IEnvRegistrar.h>
-+#include <CrySerialization/Decorators/Range.h>
-+
-+class CPlugin_CryDefaultEntities;
-+
-+namespace Cry
-+{
-+	namespace DefaultComponents
-+	{
-+		//! Float property with limits like Schematyc::Range, and with a step for the editor: dragging the field changes the
-+		//! value by one step per pixel, and the default step of 0.1 is far too coarse for values between 0 and 1.
-+		//! The step is 1 / TStepsPerUnit.
-+		template<int TMin, int TMax, int TStepsPerUnit>
-+		struct SMeldRange
-+		{
-+			SMeldRange() : value(0) {}
-+			SMeldRange(float val) : value(val) {}
-+
-+			operator float() const { return value; }
-+			operator float&() { return value; }
-+			void operator=(const float other) { value = other; }
-+			bool operator==(const SMeldRange& rhs) const { return value == rhs.value; }
-+
-+			float value;
-+		};
-+
-+		template<int TMin, int TMax, int TStepsPerUnit>
-+		inline void ReflectType(Schematyc::CTypeDesc<SMeldRange<TMin, TMax, TStepsPerUnit>>& desc)
-+		{
-+			desc.SetGUID("{6D0C2F4B-8A53-4E0E-9B7A-2C41E6F3A915}"_cry_guid);
-+			desc.SetLabel("Range");
-+		}
-+
-+		template<int TMin, int TMax, int TStepsPerUnit>
-+		inline bool Serialize(Serialization::IArchive& archive, SMeldRange<TMin, TMax, TStepsPerUnit>& value, const char* szName, const char* szLabel)
-+		{
-+			return archive(Serialization::Range(value.value, float(TMin), float(TMax), 1.0f / float(TStepsPerUnit)), szName, szLabel);
-+		}
-+
-+		//! Meld decal: placed like a decal over the seam between two or more models, it makes them look like one piece.
-+		//! It works like the soft depth test of the terrain layers, with every model in the role of the terrain: around
-+		//! the line where two models intersect, the part of a model which is buried in the other one shows through the
-+		//! surface of that one, with its own material at that very place. Nothing is moved and no surface is made up, so
-+		//! models which only touch or lie next to each other are not changed: they have to intersect.
-+		//!
-+		//! The transform of the entity controls it:
-+		//!   Position / Scale - the box in which this happens. Towards its sides the effect fades out.
-+		//!   Rotation - turns the box, and sets the shares of the models: the one whose surfaces are more parallel to
-+		//!   the decal (its Z axis is the normal) gets more. The materials themselves do not move with the rotation.
-+		//! Blend Distance sets how far from the intersection line the materials reach into each other.
-+		//!
-+		//! The models have to use the Illum shader and must not have "Ignore Terrain Layer Blending" set.
-+		class CMeldDecalComponent
-+			: public IEntityComponent
-+#ifndef RELEASE
-+			, public IEntityComponentPreviewer
-+#endif
-+		{
-+		protected:
-+			friend CPlugin_CryDefaultEntities;
-+			static void Register(Schematyc::CEnvRegistrationScope& componentScope);
-+
-+			// IEntityComponent
-+			virtual void Initialize() final;
-+
-+			virtual void ProcessEvent(const SEntityEvent& event) final;
-+			virtual Cry::Entity::EventFlags GetEventMask() const final;
-+			// ~IEntityComponent
-+
-+#ifndef RELEASE
-+			// IEntityComponentPreviewer
-+			virtual IEntityComponentPreviewer* GetPreviewer() final { return this; }
-+			virtual void SerializeProperties(Serialization::IArchive& archive) final {}
-+			virtual void Render(const IEntity& entity, const IEntityComponent& component, SEntityPreviewContext& context) const final;
-+			// ~IEntityComponentPreviewer
-+#endif
-+
-+		public:
-+			virtual ~CMeldDecalComponent() {}
-+
-+			static void ReflectType(Schematyc::CTypeDesc<CMeldDecalComponent>& desc)
-+			{
-+				desc.SetGUID("{579E89A9-E4C5-4831-B983-48D2F8559959}"_cry_guid);
-+				desc.SetEditorCategory("Effects");
-+				desc.SetLabel("Meld Decal");
-+				desc.SetDescription("Makes the models inside its box look like one piece: around the lines where they intersect, their materials are blended into each other.");
-+				desc.SetComponentFlags({ IEntityComponent::EFlags::Transform, IEntityComponent::EFlags::Socket, IEntityComponent::EFlags::Attach, IEntityComponent::EFlags::ClientOnly });
-+
-+				desc.AddMember(&CMeldDecalComponent::m_range, 'rang', "BlendDistance", "Blend Distance", "How far from the line where two models intersect their materials reach into each other, in meters", 0.15f);
-+				desc.AddMember(&CMeldDecalComponent::m_opacity, 'opac', "Opacity", "Opacity", "Overall strength", 1.f);
-+				desc.AddMember(&CMeldDecalComponent::m_diffuseOpacity, 'diff', "DiffuseOpacity", "Diffuse", "How much of the diffuse color is blended", 1.f);
-+				desc.AddMember(&CMeldDecalComponent::m_normalOpacity, 'norm', "NormalOpacity", "Normal", "How much of the normals (normal maps) is blended", 1.f);
-+				desc.AddMember(&CMeldDecalComponent::m_specularOpacity, 'spec', "SpecularOpacity", "Specular", "How much of smoothness and reflectance is blended", 1.f);
-+				desc.AddMember(&CMeldDecalComponent::m_border, 'bord', "Border", "Border", "Outer part of the box in which the effect fades out", 0.3f);
-+				desc.AddMember(&CMeldDecalComponent::m_angleInfluence, 'angi', "AngleInfluence", "Angle Influence", "0: the models get equal shares. 1: the model whose surfaces are more parallel to the decal gets more", 1.f);
-+				desc.AddMember(&CMeldDecalComponent::m_angleSharpness, 'angs', "AngleSharpness", "Angle Sharpness", "Higher values make the more parallel model win faster", 1.f);
-+			}
-+
-+			//! Creates or updates the overlay. Called automatically when the transform or a property changes.
-+			virtual void Spawn();
-+			virtual void Remove();
-+
-+			virtual void SetBlendDistance(float range) { m_range = range; }
-+			float GetBlendDistance() const { return m_range; }
-+
-+			virtual void SetOpacity(float opacity) { m_opacity = opacity; }
-+			float GetOpacity() const { return m_opacity; }
-+
-+			virtual void SetChannelOpacity(float diffuse, float normal, float specular) { m_diffuseOpacity = diffuse; m_normalOpacity = normal; m_specularOpacity = specular; }
-+			virtual void SetBorder(float border) { m_border = border; }
-+			virtual void SetWeighting(float angleInfluence, float angleSharpness) { m_angleInfluence = angleInfluence; m_angleSharpness = angleSharpness; }
-+
-+		protected:
-+			// the last number is how many pixels of dragging change the value by 1
-+			SMeldRange<0, 4, 500>  m_range = 0.15f;
-+			SMeldRange<0, 1, 250>  m_opacity = 1.f;
-+			SMeldRange<0, 1, 250>  m_diffuseOpacity = 1.f;
-+			SMeldRange<0, 1, 250>  m_normalOpacity = 1.f;
-+			SMeldRange<0, 1, 250>  m_specularOpacity = 1.f;
-+			SMeldRange<0, 1, 250>  m_border = 0.3f;
-+			SMeldRange<0, 1, 250>  m_angleInfluence = 1.f;
-+			SMeldRange<0, 16, 25>  m_angleSharpness = 1.f;
-+		};
-+	}
 +}
 diff --git a/Code/CryPlugins/CryDefaultEntities/Module/PluginDll.cpp b/Code/CryPlugins/CryDefaultEntities/Module/PluginDll.cpp
 index 20ab8858..cc338604 100644
@@ -1421,10 +1333,10 @@ index 20ab8858..cc338604 100644
  			Schematyc::CEnvRegistrationScope componentScope = scope.Register(SCHEMATYC_MAKE_ENV_COMPONENT(Cry::DefaultComponents::CFogComponent));
  			Cry::DefaultComponents::CFogComponent::Register(componentScope);
 diff --git a/Code/CryPlugins/CryDefaultEntities/Module/plugin.waf_files b/Code/CryPlugins/CryDefaultEntities/Module/plugin.waf_files
-index 4167ec4b..bfdaacd3 100644
+index 4167ec4b..6988a3d3 100644
 --- a/Code/CryPlugins/CryDefaultEntities/Module/plugin.waf_files
 +++ b/Code/CryPlugins/CryDefaultEntities/Module/plugin.waf_files
-@@ -57,7 +57,9 @@
+@@ -57,7 +57,11 @@
              "DefaultComponents/Effects/FogComponent.cpp", 
              "DefaultComponents/Effects/FogComponent.h", 
              "DefaultComponents/Effects/DecalComponent.cpp", 
@@ -1432,6 +1344,8 @@ index 4167ec4b..bfdaacd3 100644
 +            "DefaultComponents/Effects/DecalComponent.h",
 +            "DefaultComponents/Effects/MeldDecalComponent.cpp",
 +            "DefaultComponents/Effects/MeldDecalComponent.h",
++            "DefaultComponents/Effects/MeldDecalRenderNode.cpp",
++            "DefaultComponents/Effects/MeldDecalRenderNode.h",
              "DefaultComponents/Effects/WaterRippleComponent.cpp", 
              "DefaultComponents/Effects/WaterRippleComponent.h", 
              "DefaultComponents/Effects/RainComponent.cpp", 

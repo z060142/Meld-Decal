@@ -6,10 +6,6 @@ This repository holds two kinds of material, under different terms.
 
 This covers `meld-decal-5.7.1.patch` and these files under `src/`, which are modified or derived CRYENGINE files:
 
-- `Code/CryEngine/CryCommon/Cry3DEngine/IRenderNode.h`
-- `Code/CryEngine/Cry3DEngine/DecalRenderNode.h`
-- `Code/CryEngine/Cry3DEngine/DecalRenderNode.cpp`
-- `Code/CryEngine/Cry3DEngine/3dEngine.cpp`
 - `Code/CryPlugins/CryDefaultEntities/Module/PluginDll.cpp`
 - `Code/CryPlugins/CryDefaultEntities/Module/CMakeLists.txt`
 - `Code/CryPlugins/CryDefaultEntities/Module/plugin.waf_files`
@@ -23,7 +19,7 @@ To use this material you need your own CRYENGINE license from Crytek. If you do 
 
 ## 2. Original work (MIT)
 
-This covers `MeldDecalComponent.h` and `MeldDecalComponent.cpp`, the Meld Decal code added to the files of section 1, and the documentation of this repository.
+This covers `MeldDecalComponent.h`, `MeldDecalComponent.cpp`, `MeldDecalRenderNode.h` and `MeldDecalRenderNode.cpp`, the lines added to the files of section 1, and the documentation of this repository.
 
 These files include CRYENGINE headers and compile against CRYENGINE. Building and running them requires a CRYENGINE license as described in section 1.
 

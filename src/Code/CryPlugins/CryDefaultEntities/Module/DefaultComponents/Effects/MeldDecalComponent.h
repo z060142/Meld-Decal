@@ -1,5 +1,7 @@
 #pragma once
 
+#include "MeldDecalRenderNode.h"
+
 #include <CryRenderer/IRenderer.h>
 #include <CryRenderer/IShader.h>
 
@@ -44,6 +46,7 @@ namespace Cry
 		}
 
 		//! Meld decal: placed like a decal over the seam between two or more models, it makes them look like one piece.
+		//! It is not a decal of the engine, it is only used like one (see CMeldDecalRenderNode).
 		//! It works like the soft depth test of the terrain layers, with every model in the role of the terrain: around
 		//! the line where two models intersect, the part of a model which is buried in the other one shows through the
 		//! surface of that one, with its own material at that very place. Nothing is moved and no surface is made up, so
@@ -68,6 +71,7 @@ namespace Cry
 
 			// IEntityComponent
 			virtual void Initialize() final;
+			virtual void OnShutDown() final { Remove(); }
 
 			virtual void ProcessEvent(const SEntityEvent& event) final;
 			virtual Cry::Entity::EventFlags GetEventMask() const final;
@@ -126,6 +130,9 @@ namespace Cry
 			SMeldRange<0, 1, 250>  m_border = 0.3f;
 			SMeldRange<0, 1, 250>  m_angleInfluence = 1.f;
 			SMeldRange<0, 16, 25>  m_angleSharpness = 1.f;
+
+			// the overlay; drawn by the engine, owned by the component
+			std::unique_ptr<CMeldDecalRenderNode> m_pRenderNode;
 		};
 	}
 }

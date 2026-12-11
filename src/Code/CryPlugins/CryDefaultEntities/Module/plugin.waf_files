@@ -60,6 +60,8 @@
             "DefaultComponents/Effects/DecalComponent.h",
             "DefaultComponents/Effects/MeldDecalComponent.cpp",
             "DefaultComponents/Effects/MeldDecalComponent.h",
+            "DefaultComponents/Effects/MeldDecalRenderNode.cpp",
+            "DefaultComponents/Effects/MeldDecalRenderNode.h",
             "DefaultComponents/Effects/WaterRippleComponent.cpp", 
             "DefaultComponents/Effects/WaterRippleComponent.h", 
             "DefaultComponents/Effects/RainComponent.cpp", 
